@@ -1,0 +1,234 @@
+from flask import Flask, request
+import dash
+from dash import dcc, html
+from dash.dependencies import Output, Input
+import plotly.graph_objs as go
+from collections import deque
+import numpy as np
+import time
+
+# -------- CONFIG --------
+HOST = "0.0.0.0"
+PORT = 5000
+SAMPLING_RATE = 200.0   # Hz
+MAX_BUF = 1024          
+TEMP_ALERT = 25.0       # °C límite de alerta
+VIB_ALERT = 20000       # magnitud de vibración crítica
+PEAK_WINDOW = 10        
+
+AX_ALERT = 20000
+AY_ALERT = 20000
+AZ_ALERT = 17000
+AX_COLOR = 'purple'
+AY_COLOR = 'orange'
+AZ_COLOR = 'cyan'
+
+# ------------------------
+
+server = Flask(__name__)
+
+# Buffers
+ax_buf = deque(maxlen=MAX_BUF)
+ay_buf = deque(maxlen=MAX_BUF)
+az_buf = deque(maxlen=MAX_BUF)
+temp_buf = deque(maxlen=MAX_BUF)
+time_buf = deque(maxlen=MAX_BUF)
+
+# Recibir datos del ESP32
+@server.route('/data', methods=['POST'])
+def recibir_datos():
+    data = request.get_json(force=True, silent=True)
+    if not data:
+        print("ERROR: JSON vacío")
+        return "ERROR", 400
+    try:
+        ax_buf.append(data["ax"])
+        ay_buf.append(data["ay"])
+        az_buf.append(data["az"])
+        temp_buf.append(data["temp"])
+        time_buf.append(time.time())
+    except Exception as e:
+        print("ERROR procesando JSON:", e)
+        return "PARSE ERROR", 400
+    return "OK", 200
+
+# ---- Dash UI ----
+app = dash.Dash(__name__, server=server)
+
+app.layout = html.Div([
+    html.H1("🔧 Análisis de Vibración y Temperatura en Motores Eléctricos", 
+            style={'textAlign':'center','marginBottom':30, 'color':'white'}),
+
+    html.Div(id='live_values', style={'textAlign':'center','fontSize':20, 'marginBottom':20, 'color':'white'}),
+
+    # Cuadros de alerta de temperatura y vibración
+    html.Div([
+        html.Div(id='temp_alert_box', children='Temperatura Normal', 
+                 style={'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                        'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                        'borderRadius':'8px','backgroundColor':'green'}),
+        html.Div(id='vib_alert_box', children='Vibración Normal', 
+                 style={'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                        'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                        'borderRadius':'8px','backgroundColor':'blue'})
+    ], style={'textAlign':'center','marginBottom':20}),
+
+    # Cuadros de alerta de aceleraciones individuales
+    html.Div([
+        html.Div(id='ax_alert_box', children='POSIBLE FALLO EN LOS RODAMIENTOS', 
+                 style={'width':'250px','height':'100px','lineHeight':'50px','textAlign':'center',
+                        'color':'white','fontWeight':'bold','margin':'5px','display':'inline-block',
+                        'borderRadius':'8px','backgroundColor':AX_COLOR}),
+        html.Div(id='ay_alert_box', children='POSIBLE FALLO DESALINEAMIENTO DEL EJE', 
+                 style={'width':'300px','height':'100px','lineHeight':'50px','textAlign':'center',
+                        'color':'white','fontWeight':'bold','margin':'5px','display':'inline-block',
+                        'borderRadius':'8px','backgroundColor':AY_COLOR}),
+        html.Div(id='az_alert_box', children='POSIBLE FALLO DESBALANCEO EN EL ROTOR', 
+                 style={'width':'300px','height':'100px','lineHeight':'50px','textAlign':'center',
+                        'color':'white','fontWeight':'bold','margin':'5px','display':'inline-block',
+                        'borderRadius':'8px','backgroundColor':AZ_COLOR}),
+    ], style={'textAlign':'center','marginBottom':20}),
+
+    dcc.Tabs([
+        dcc.Tab(label='Tiempo', children=[
+            html.Div([
+                dcc.Graph(id='time_ax'),
+                dcc.Graph(id='time_ay'),
+                dcc.Graph(id='time_az'),
+                dcc.Graph(id='temp')
+            ], style={'display':'grid','gridTemplateColumns':'1fr 1fr','gap':'10px','padding':'10px'})
+        ]),
+        dcc.Tab(label='Frecuencia (FFT)', children=[
+            html.Div([
+                dcc.Graph(id='spec_ax'),
+                dcc.Graph(id='spec_ay'),
+                dcc.Graph(id='spec_az'),
+            ], style={'display':'grid','gridTemplateColumns':'1fr 1fr 1fr','gap':'10px','padding':'10px'})
+        ]),
+    ]),
+
+    dcc.Interval(id='interval', interval=500, n_intervals=0)
+], style={'backgroundColor':'#0b1c2d', 'padding':'20px', 'minHeight':'100vh'})  # fondo oscuro tipo tu imagen
+
+# --- FFT ---
+def compute_fft(buf, fs, n_fft=256):
+    if len(buf) < n_fft:
+        return np.array([]), np.array([])
+    data = np.array(list(buf)[-n_fft:])
+    data = data - np.mean(data)
+    window = np.hanning(n_fft)
+    data_win = data * window
+    fft_res = np.fft.rfft(data_win)
+    mag = np.abs(fft_res) / (n_fft / 2)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+    return freqs, mag
+
+# --- Callback ---
+@app.callback(
+    [Output('time_ax','figure'),
+     Output('time_ay','figure'),
+     Output('time_az','figure'),
+     Output('temp','figure'),
+     Output('spec_ax','figure'),
+     Output('spec_ay','figure'),
+     Output('spec_az','figure'),
+     Output('live_values','children'),
+     Output('temp_alert_box','style'),
+     Output('vib_alert_box','style'),
+     Output('ax_alert_box','style'),
+     Output('ay_alert_box','style'),
+     Output('az_alert_box','style')],
+    [Input('interval','n_intervals')]
+)
+def update_graphs(n):
+    fig_tx = go.Figure([go.Scatter(y=list(ax_buf), mode='lines', line=dict(color='red'))])
+    fig_tx.update_layout(title='Aceleración X', template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+
+    fig_ty = go.Figure([go.Scatter(y=list(ay_buf), mode='lines', line=dict(color='green'))])
+    fig_ty.update_layout(title='Aceleración Y', template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+
+    fig_tz = go.Figure([go.Scatter(y=list(az_buf), mode='lines', line=dict(color='blue'))])
+    fig_tz.update_layout(title='Aceleración Z', template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+
+    fig_temp = go.Figure([go.Scatter(y=list(temp_buf), mode='lines', line=dict(color='orange'))])
+    fig_temp.update_layout(title='Temperatura (°C)', template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+
+    fx, mx = compute_fft(ax_buf, SAMPLING_RATE)
+    fy, my = compute_fft(ay_buf, SAMPLING_RATE)
+    fz, mz = compute_fft(az_buf, SAMPLING_RATE)
+
+    spec_ax_fig = go.Figure()
+    spec_ay_fig = go.Figure()
+    spec_az_fig = go.Figure()
+
+    if fx.size:
+        spec_ax_fig.add_trace(go.Bar(x=fx, y=mx, marker_color='red'))
+        spec_ax_fig.update_layout(title="Espectro X (FFT)", xaxis_title="Hz", template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+    if fy.size:
+        spec_ay_fig.add_trace(go.Bar(x=fy, y=my, marker_color='green'))
+        spec_ay_fig.update_layout(title="Espectro Y (FFT)", xaxis_title="Hz", template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+    if fz.size:
+        spec_az_fig.add_trace(go.Bar(x=fz, y=mz, marker_color='blue'))
+        spec_az_fig.update_layout(title="Espectro Z (FFT)", xaxis_title="Hz", template='plotly_dark', paper_bgcolor='#0b1c2d', plot_bgcolor='#0b1c2d')
+
+    live_text = f"Últimos valores → AX: {ax_buf[-1] if ax_buf else 0}, AY: {ay_buf[-1] if ay_buf else 0}, AZ: {az_buf[-1] if az_buf else 0}, Temp: {temp_buf[-1] if temp_buf else 0:.2f}°C"
+
+    # Alertas temperatura
+    if temp_buf and temp_buf[-1] >= TEMP_ALERT:
+        color_temp = 'red' if n % 2 == 0 else 'darkred'
+        temp_style = {'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                      'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                      'borderRadius':'8px','backgroundColor':color_temp,
+                      'children':'⚠ ALERTA TEMPERATURA'}
+    else:
+        temp_style = {'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                      'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                      'borderRadius':'8px','backgroundColor':'green',
+                      'children':'Temperatura Normal'}
+
+    # Alertas vibración
+    vib_instant = 0
+    if ax_buf and ay_buf and az_buf:
+        vib_instant = max(
+            max(abs(np.array(list(ax_buf)[-PEAK_WINDOW:]))),
+            max(abs(np.array(list(ay_buf)[-PEAK_WINDOW:]))),
+            max(abs(np.array(list(az_buf)[-PEAK_WINDOW:]))),
+        )
+
+    if vib_instant >= VIB_ALERT:
+        color_vib = 'red' if n % 2 == 0 else 'darkred'
+        vib_style = {'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                     'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                     'borderRadius':'8px','backgroundColor':color_vib,
+                     'children':'⚠ ALERTA VIBRACIÓN'}
+    else:
+        vib_style = {'width':'350px','height':'80px','lineHeight':'80px','textAlign':'center',
+                     'color':'white','fontWeight':'bold','margin':'10px','display':'inline-block',
+                     'borderRadius':'8px','backgroundColor':'blue',
+                     'children':'Vibración Normal'}
+
+    # Alertas aceleraciones individuales
+    def aceleracion_alert(value, umbral, base_color, texto_normal):
+        if value >= umbral:
+            color = 'red' if n % 2 == 0 else 'darkred'
+            texto = f'⚠ {texto_normal}'
+        else:
+            color = base_color
+            texto = texto_normal
+        return {
+            'width':'250px','height':'100px','lineHeight':'50px','textAlign':'center',
+            'color':'white','fontWeight':'bold','margin':'5px','display':'inline-block',
+            'borderRadius':'8px','backgroundColor':color,
+            'whiteSpace':'pre-line',
+            'children': texto
+        }
+
+    ax_alert_box = aceleracion_alert(ax_buf[-1] if ax_buf else 0, AX_ALERT, AX_COLOR, 'POSIBLE FALLO EN LOS RODAMIENTOS')
+    ay_alert_box = aceleracion_alert(ay_buf[-1] if ay_buf else 0, AY_ALERT, AY_COLOR, 'POSIBLE FALLO DESALINEAMIENTO DEL EJE')
+    az_alert_box = aceleracion_alert(az_buf[-1] if az_buf else 0, AZ_ALERT, AZ_COLOR, 'POSIBLE FALLO DESBALANCEO EN EL ROTOR')
+
+    return fig_tx, fig_ty, fig_tz, fig_temp, spec_ax_fig, spec_ay_fig, spec_az_fig, live_text, temp_style, vib_style, ax_alert_box, ay_alert_box, az_alert_box
+
+if __name__ == '__main__':
+    print(f"\nDashboard escuchando en http://{HOST}:{PORT}\n")
+    app.run(debug=True, host=HOST, port=PORT)
